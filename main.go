@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"math"
@@ -41,6 +40,15 @@ var errLimited = errors.New("quota")
 type limited struct{ retry int }
 
 func (l limited) Error() string { return "quota" }
+
+// needConfirm is returned when the free quota is gone and a paid lookup must be
+// shown to the user with its price before it is allowed to run.
+type needConfirm struct {
+	EstimateIDR float64
+	ResetsAt    string
+}
+
+func (n needConfirm) Error() string { return "confirm" }
 
 // ---------- store ----------
 
@@ -134,7 +142,7 @@ func (p *panggil) post(path string, body any, hdr map[string]string) (int, map[s
 }
 
 // run quotes a catalog item and executes it with a hard Rp0 cap.
-func (p *panggil) run(catID string, body map[string]any) (json.RawMessage, error) {
+func (p *panggil) run(catID string, body map[string]any, paid bool, confirm float64) (json.RawMessage, error) {
 	in := map[string]any{"id": catID, "input": map[string]any{"body": body}, "maxChargeIdr": 0}
 	var maxCharge float64
 	st, q, err := p.post("catalog/quote", in, nil)
@@ -144,26 +152,32 @@ func (p *panggil) run(catID string, body map[string]any) (json.RawMessage, error
 	ticket, _ := q["ticket"].(string)
 	if st == 429 || st == 409 {
 		retry, _ := q["retryAfterSeconds"].(float64)
-		if os.Getenv("PAID_FALLBACK") != "1" {
+		resets := time.Now().Add(time.Duration(retry) * time.Second).UTC().Format("15:04 UTC")
+		if !paid {
 			return nil, limited{int(retry)}
 		}
-		// Opt-in paid path: quote the provider offer and respect the Rp cap below.
+		// Paid path: quote first to learn the exact price, never run blind.
 		in["billing"] = "paid"
-		if cap, ok := os.LookupEnv("MAX_CHARGE_IDR"); ok {
-			var n float64
-			fmt.Sscanf(cap, "%g", &n)
-			in["maxChargeIdr"] = n
-		}
+		delete(in, "maxChargeIdr")
 		st, q, err = p.post("catalog/quote", in, nil)
 		if err != nil {
 			return nil, err
 		}
-		ticket, _ = q["ticket"].(string)
-		if st != 200 || ticket == "" {
+		if st == 422 {
+			req, _ := q["requiredIdr"].(float64)
+			return nil, needConfirm{EstimateIDR: req, ResetsAt: resets}
+		}
+		if st != 200 {
 			return nil, errors.New("offer rejected")
 		}
-		if mc, _ := q["maxChargeIdr"].(float64); mc > 0 {
-			maxCharge = mc
+		est, _ := q["maxChargeIdr"].(float64)
+		if est <= 0 || confirm+0.01 < est {
+			return nil, needConfirm{EstimateIDR: est, ResetsAt: resets}
+		}
+		maxCharge = est
+		ticket, _ = q["ticket"].(string)
+		if ticket == "" {
+			return nil, errors.New("offer rejected")
 		}
 	} else if st != 200 || ticket == "" {
 		return nil, errors.New("offer rejected")
@@ -210,8 +224,25 @@ func (p *panggil) run(catID string, body map[string]any) (json.RawMessage, error
 	return out, nil
 }
 
+// estimate quotes a paid lookup without running it, so the UI can show the price.
+func (p *panggil) estimate(catID string, body map[string]any) float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, q, err := p.post("catalog/quote", map[string]any{
+		"id": catID, "input": map[string]any{"body": body}, "billing": "paid",
+	}, nil)
+	if err != nil {
+		return 0
+	}
+	mc, _ := q["maxChargeIdr"].(float64)
+	if mc == 0 {
+		mc, _ = q["requiredIdr"].(float64)
+	}
+	return mc
+}
+
 // cached runs lookups through the store so the same query is only fetched once.
-func (s *Store) cached(p *panggil, key string, catID string, body map[string]any) (json.RawMessage, error) {
+func (s *Store) cached(p *panggil, key string, catID string, body map[string]any, paid bool, confirm float64) (json.RawMessage, error) {
 	s.mu.Lock()
 	if v, ok := s.Cache[key]; ok {
 		s.mu.Unlock()
@@ -219,7 +250,7 @@ func (s *Store) cached(p *panggil, key string, catID string, body map[string]any
 	}
 	s.mu.Unlock()
 	p.mu.Lock()
-	out, err := p.run(catID, body)
+	out, err := p.run(catID, body, paid, confirm)
 	p.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -229,6 +260,19 @@ func (s *Store) cached(p *panggil, key string, catID string, body map[string]any
 	s.save()
 	s.mu.Unlock()
 	return out, nil
+}
+
+// paidOpts reads ?paid=1&confirm=<idr>. Paid lookups require a signed-in user.
+func (s *Store) paidOpts(w http.ResponseWriter, r *http.Request) (bool, float64, bool) {
+	if r.URL.Query().Get("paid") != "1" {
+		return false, 0, true
+	}
+	if s.sessionUser(r) == "" {
+		writeJSON(w, 401, map[string]string{"error": "log in to use paid lookups"})
+		return false, 0, false
+	}
+	c, _ := strconv.ParseFloat(r.URL.Query().Get("confirm"), 64)
+	return true, c, true
 }
 
 // ---------- auth ----------
@@ -255,6 +299,16 @@ func (s *Store) sessionUser(r *http.Request) string {
 }
 
 func writeFail(w http.ResponseWriter, err error, msg string) {
+	var nc needConfirm
+	if errors.As(err, &nc) {
+		writeJSON(w, 402, map[string]any{
+			"error":       "free lookups are used up for now. This paid lookup costs Rp" + ftoa(nc.EstimateIDR) + " — confirm to run it.",
+			"estimateIdr": nc.EstimateIDR,
+			"resetsAt":    nc.ResetsAt,
+			"confirm":     "add &confirm=" + ftoa(nc.EstimateIDR) + " to approve this charge",
+		})
+		return
+	}
 	var l limited
 	if errors.As(err, &l) {
 		msg := "free lookups are rate-limited right now — the free quota is 20 per hour and resets at " + time.Now().Add(time.Duration(l.retry)*time.Second).UTC().Format("15:04") + " UTC."
@@ -349,7 +403,11 @@ func (s *Store) handleSearch(p *panggil, w http.ResponseWriter, r *http.Request)
 		body["sortBy"] = v
 	}
 	b, _ := json.Marshal(body)
-	raw, err := s.cached(p, "search:"+string(b), catSearch, body)
+	paid, confirm, ok := s.paidOpts(w, r)
+	if !ok {
+		return
+	}
+	raw, err := s.cached(p, "search:"+string(b), catSearch, body, paid, confirm)
 	if err != nil {
 		writeFail(w, err, "could not load results, try again")
 		return
@@ -363,12 +421,16 @@ func (s *Store) handleProfile(p *panggil, w http.ResponseWriter, r *http.Request
 		writeJSON(w, 400, map[string]string{"error": "handle required"})
 		return
 	}
-	raw, err := s.cached(p, "profile:"+h, catProfile, map[string]any{"handle": h})
+	paid, confirm, ok := s.paidOpts(w, r)
+	if !ok {
+		return
+	}
+	raw, err := s.cached(p, "profile:"+h, catProfile, map[string]any{"handle": h}, paid, confirm)
 	if err != nil {
 		writeFail(w, err, "profile not found")
 		return
 	}
-	vraw, verr := s.cached(p, "videos:"+h, catVideos, map[string]any{"handle": h, "limit": 10})
+	vraw, verr := s.cached(p, "videos:"+h, catVideos, map[string]any{"handle": h, "limit": 10}, paid, confirm)
 	out := map[string]any{"profile": raw}
 	if verr == nil {
 		out["videos"] = vraw
@@ -383,16 +445,45 @@ func (s *Store) handleVideo(p *panggil, w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	out := map[string]any{}
-	video, err := s.cached(p, "video:"+u, catVideo, map[string]any{"video": u})
+	paid, confirm, ok := s.paidOpts(w, r)
+	if !ok {
+		return
+	}
+	if paid {
+		// Quote all three parts up front so the user approves one total.
+		total := 0.0
+		parts := []struct {
+			key, cat string
+			body     map[string]any
+		}{
+			{"video:" + u, catVideo, map[string]any{"video": u}},
+			{"transcript:" + u, catTranscript, map[string]any{"video": u}},
+			{"comments:" + u, catComments, map[string]any{"video": u}},
+		}
+		s.mu.Lock()
+		for _, pt := range parts {
+			if _, hit := s.Cache[pt.key]; !hit {
+				s.mu.Unlock()
+				total += p.estimate(pt.cat, pt.body)
+				s.mu.Lock()
+			}
+		}
+		s.mu.Unlock()
+		if total > 0 && confirm+0.01 < total {
+			writeFail(w, needConfirm{EstimateIDR: total}, "")
+			return
+		}
+	}
+	video, err := s.cached(p, "video:"+u, catVideo, map[string]any{"video": u}, paid, confirm)
 	if err != nil {
 		writeFail(w, err, "video not found")
 		return
 	}
 	out["video"] = video
-	if tr, err := s.cached(p, "transcript:"+u, catTranscript, map[string]any{"video": u}); err == nil {
+	if tr, err := s.cached(p, "transcript:"+u, catTranscript, map[string]any{"video": u}, paid, confirm); err == nil {
 		out["transcript"] = tr
 	}
-	if cs, err := s.cached(p, "comments:"+u, catComments, map[string]any{"video": u}); err == nil {
+	if cs, err := s.cached(p, "comments:"+u, catComments, map[string]any{"video": u}, paid, confirm); err == nil {
 		out["comments"] = cs
 	}
 	writeJSON(w, 200, out)
@@ -406,7 +497,11 @@ func (s *Store) handleLessons(p *panggil, w http.ResponseWriter, r *http.Request
 		return
 	}
 	body := map[string]any{"query": q, "limit": 20, "sortBy": "most-liked"}
-	raw, err := s.cached(p, "search:"+mustJSON(body), catSearch, body)
+	paid, confirm, ok := s.paidOpts(w, r)
+	if !ok {
+		return
+	}
+	raw, err := s.cached(p, "search:"+mustJSON(body), catSearch, body, paid, confirm)
 	if err != nil {
 		writeFail(w, err, "could not load results")
 		return
