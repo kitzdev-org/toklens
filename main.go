@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -34,6 +35,12 @@ const (
 var panggilKey = os.Getenv("PANGGIL_KEY")
 
 var errLimited = errors.New("quota")
+
+// limited is returned when Panggil's free social quota (20 lookups/hour/account,
+// shared across all free TikTok ops) is used up.
+type limited struct{ retry int }
+
+func (l limited) Error() string { return "quota" }
 
 // ---------- store ----------
 
@@ -129,21 +136,46 @@ func (p *panggil) post(path string, body any, hdr map[string]string) (int, map[s
 // run quotes a catalog item and executes it with a hard Rp0 cap.
 func (p *panggil) run(catID string, body map[string]any) (json.RawMessage, error) {
 	in := map[string]any{"id": catID, "input": map[string]any{"body": body}, "maxChargeIdr": 0}
+	var maxCharge float64
 	st, q, err := p.post("catalog/quote", in, nil)
 	if err != nil {
 		return nil, err
 	}
 	ticket, _ := q["ticket"].(string)
 	if st == 429 || st == 409 {
-		return nil, errLimited
-	}
-	if st != 200 || ticket == "" {
+		retry, _ := q["retryAfterSeconds"].(float64)
+		if os.Getenv("PAID_FALLBACK") != "1" {
+			return nil, limited{int(retry)}
+		}
+		// Opt-in paid path: quote the provider offer and respect the Rp cap below.
+		in["billing"] = "paid"
+		if cap, ok := os.LookupEnv("MAX_CHARGE_IDR"); ok {
+			var n float64
+			fmt.Sscanf(cap, "%g", &n)
+			in["maxChargeIdr"] = n
+		}
+		st, q, err = p.post("catalog/quote", in, nil)
+		if err != nil {
+			return nil, err
+		}
+		ticket, _ = q["ticket"].(string)
+		if st != 200 || ticket == "" {
+			return nil, errors.New("offer rejected")
+		}
+		if mc, _ := q["maxChargeIdr"].(float64); mc > 0 {
+			maxCharge = mc
+		}
+	} else if st != 200 || ticket == "" {
 		return nil, errors.New("offer rejected")
+	}
+	chargeHdr := "0"
+	if maxCharge > 0 {
+		chargeHdr = strconv.FormatFloat(maxCharge, 'f', 2, 64)
 	}
 	key := randHex(16)
 	st, r, err := p.post("query", map[string]any{"op": "catalog.run", "ticket": ticket}, map[string]string{
 		"Idempotency-Key":  key,
-		"X-Max-Charge-Idr": "0",
+		"X-Max-Charge-Idr": chargeHdr,
 		"Prefer":           "wait=10",
 	})
 	if err != nil {
@@ -153,7 +185,7 @@ func (p *panggil) run(catID string, body map[string]any) (json.RawMessage, error
 		time.Sleep(time.Duration(1+i) * time.Second)
 		st, r, err = p.post("query", map[string]any{"op": "catalog.run", "ticket": ticket}, map[string]string{
 			"Idempotency-Key":  key,
-			"X-Max-Charge-Idr": "0",
+			"X-Max-Charge-Idr": chargeHdr,
 			"Prefer":           "wait=10",
 		})
 		if err != nil {
@@ -223,8 +255,13 @@ func (s *Store) sessionUser(r *http.Request) string {
 }
 
 func writeFail(w http.ResponseWriter, err error, msg string) {
-	if errors.Is(err, errLimited) {
-		writeJSON(w, 429, map[string]string{"error": "free lookup quota is exhausted for now — try again later"})
+	var l limited
+	if errors.As(err, &l) {
+		msg := "free lookups are rate-limited right now — the free quota is 20 per hour and resets at " + time.Now().Add(time.Duration(l.retry)*time.Second).UTC().Format("15:04") + " UTC."
+		if os.Getenv("PAID_FALLBACK") != "1" {
+			msg += " Cached results still work."
+		}
+		writeJSON(w, 429, map[string]string{"error": msg, "retryAfterSeconds": strconv.Itoa(l.retry)})
 		return
 	}
 	writeJSON(w, 404, map[string]string{"error": msg})
