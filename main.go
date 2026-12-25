@@ -312,9 +312,7 @@ func writeFail(w http.ResponseWriter, err error, msg string) {
 	var l limited
 	if errors.As(err, &l) {
 		msg := "free lookups are rate-limited right now — the free quota is 20 per hour and resets at " + time.Now().Add(time.Duration(l.retry)*time.Second).UTC().Format("15:04") + " UTC."
-		if os.Getenv("PAID_FALLBACK") != "1" {
-			msg += " Cached results still work."
-		}
+		msg += " Cached results still work; paid lookups are available after logging in."
 		writeJSON(w, 429, map[string]string{"error": msg, "retryAfterSeconds": strconv.Itoa(l.retry)})
 		return
 	}
